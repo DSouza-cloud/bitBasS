@@ -1,0 +1,6 @@
+{
+  "name": "bitBasS",
+  "description": "bitBasS — Reprodutor de música e estúdio DSP com identidade neon, streaming integral, equalizador sub-bass de 10 bandas e modo cinema.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
