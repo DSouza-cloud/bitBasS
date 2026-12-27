@@ -3,6 +3,11 @@ package com.bitbass.app;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.WebView;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.CapacitorWebView;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -12,6 +17,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 @CapacitorPlugin(name = "BitBassMedia")
 public class BitBassMediaPlugin extends Plugin {
     private static volatile BitBassMediaPlugin activeInstance;
+    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     public void load() {
@@ -43,6 +49,9 @@ public class BitBassMediaPlugin extends Plugin {
         double positionSec = call.getDouble("position", 0.0);
         boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
 
+        // Update immediately on JS bridge call to eliminate race when user hits Home right after Play
+        CapacitorWebView.setKeepAliveInBackground(isPlaying);
+
         Intent intent = new Intent(context, MediaPlaybackService.class);
         intent.setAction(MediaPlaybackService.ACTION_UPDATE);
         intent.putExtra("title", title);
@@ -54,12 +63,16 @@ public class BitBassMediaPlugin extends Plugin {
         intent.putExtra("isPlaying", isPlaying);
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isPlaying) {
                 context.startForegroundService(intent);
             } else {
                 context.startService(intent);
             }
-        } catch (Exception ignored) {
+        } catch (Exception firstError) {
+            try {
+                context.startService(intent);
+            } catch (Exception ignored) {
+            }
         }
 
         call.resolve();
@@ -67,6 +80,7 @@ public class BitBassMediaPlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
+        CapacitorWebView.setKeepAliveInBackground(false);
         Context context = getContext();
         if (context != null) {
             try {
@@ -88,5 +102,33 @@ public class BitBassMediaPlugin extends Plugin {
             payload.put("seekSec", seekMs / 1000.0);
         }
         instance.notifyListeners("mediaAction", payload);
+    }
+
+    public static void dispatchAppBackground(boolean background) {
+        BitBassMediaPlugin instance = activeInstance;
+        if (instance == null) return;
+        JSObject payload = new JSObject();
+        payload.put("background", background);
+        instance.notifyListeners("appBackground", payload);
+    }
+
+    public static void wakeWebViewForPlayback() {
+        CapacitorWebView.setKeepAliveInBackground(true);
+        mainHandler.post(() -> {
+            BitBassMediaPlugin instance = activeInstance;
+            if (instance == null) return;
+            Bridge bridge = instance.getBridge();
+            if (bridge == null) return;
+            WebView webView = bridge.getWebView();
+            if (webView == null) return;
+            try {
+                if (webView instanceof CapacitorWebView) {
+                    ((CapacitorWebView) webView).ensureVisibleForPlayback();
+                }
+                webView.onResume();
+                webView.resumeTimers();
+            } catch (Exception ignored) {
+            }
+        });
     }
 }

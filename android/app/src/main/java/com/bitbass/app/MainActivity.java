@@ -13,6 +13,7 @@ import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.CapacitorWebView;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_POST_NOTIFICATIONS = 1042;
@@ -73,21 +74,38 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        BitBassMediaPlugin.dispatchAppBackground(false);
+        if (this.bridge != null && this.bridge.getWebView() instanceof CapacitorWebView) {
+            ((CapacitorWebView) this.bridge.getWebView()).syncWindowVisibility();
+        }
+    }
+
+    @Override
     public void onPause() {
+        BitBassMediaPlugin.dispatchAppBackground(true);
         super.onPause();
         keepWebViewAudioAliveIfPlaying();
     }
 
     @Override
     public void onStop() {
+        BitBassMediaPlugin.dispatchAppBackground(true);
         super.onStop();
         keepWebViewAudioAliveIfPlaying();
     }
 
     private void keepWebViewAudioAliveIfPlaying() {
-        if (!MediaPlaybackService.isPlaybackActive()) return;
+        if (!MediaPlaybackService.isPlaybackActive() && !CapacitorWebView.isKeepAliveInBackground()) {
+            return;
+        }
+        CapacitorWebView.setKeepAliveInBackground(true);
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
+            if (webView instanceof CapacitorWebView) {
+                ((CapacitorWebView) webView).ensureVisibleForPlayback();
+            }
             webView.onResume();
             webView.resumeTimers();
         }

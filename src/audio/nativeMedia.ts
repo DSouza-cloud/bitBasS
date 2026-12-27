@@ -24,6 +24,10 @@ interface BitBassMediaPluginInterface {
     eventName: 'mediaAction',
     listenerFunc: (event: NativeMediaActionEvent) => void
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'appBackground',
+    listenerFunc: (event: { background: boolean }) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 const BitBassMedia = registerPlugin<BitBassMediaPluginInterface>('BitBassMedia');
@@ -56,6 +60,22 @@ export async function subscribeNativeMediaActions(
   if (!isNativeAndroidMediaSupported()) return () => {};
   try {
     const handle = await BitBassMedia.addListener('mediaAction', handler);
+    return () => {
+      void handle.remove();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export async function subscribeNativeAppBackground(
+  handler: (background: boolean) => void
+): Promise<() => void> {
+  if (!isNativeAndroidMediaSupported()) return () => {};
+  try {
+    const handle = await BitBassMedia.addListener('appBackground', (ev) => {
+      handler(Boolean(ev?.background));
+    });
     return () => {
       void handle.remove();
     };

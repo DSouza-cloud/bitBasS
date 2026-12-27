@@ -13,11 +13,13 @@ import android.graphics.BitmapFactory;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import com.getcapacitor.CapacitorWebView;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -35,11 +37,13 @@ public class MediaPlaybackService extends Service {
     private static final String CHANNEL_ID = "bitbass_media_playback";
     private static final int NOTIFICATION_ID = 4102;
 
+    private static final long WAKELOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L;
     private static volatile boolean playbackActive = false;
 
     private MediaSession mediaSession;
     private NotificationManager notificationManager;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -68,6 +72,14 @@ public class MediaPlaybackService extends Service {
             wakeLock.setReferenceCounted(false);
         }
 
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wm != null) {
+            wifiLock = createWifiLock(wm);
+            if (wifiLock != null) {
+                wifiLock.setReferenceCounted(false);
+            }
+        }
+
         mediaSession = new MediaSession(this, "bitBasS_MediaSession");
         mediaSession.setFlags(
                 MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
@@ -76,21 +88,34 @@ public class MediaPlaybackService extends Service {
         mediaSession.setCallback(new MediaSession.Callback() {
             @Override
             public void onPlay() {
+                currentIsPlaying = true;
+                playbackActive = true;
+                CapacitorWebView.setKeepAliveInBackground(true);
+                acquireLocks();
+                BitBassMediaPlugin.wakeWebViewForPlayback();
+                updateSessionAndNotification(true);
                 BitBassMediaPlugin.dispatchMediaAction("play", -1L);
             }
 
             @Override
             public void onPause() {
+                currentIsPlaying = false;
+                playbackActive = false;
+                CapacitorWebView.setKeepAliveInBackground(false);
+                releaseLocks();
+                updateSessionAndNotification(false);
                 BitBassMediaPlugin.dispatchMediaAction("pause", -1L);
             }
 
             @Override
             public void onSkipToNext() {
+                BitBassMediaPlugin.wakeWebViewForPlayback();
                 BitBassMediaPlugin.dispatchMediaAction("next", -1L);
             }
 
             @Override
             public void onSkipToPrevious() {
+                BitBassMediaPlugin.wakeWebViewForPlayback();
                 BitBassMediaPlugin.dispatchMediaAction("prev", -1L);
             }
 
@@ -102,6 +127,14 @@ public class MediaPlaybackService extends Service {
         mediaSession.setActive(true);
     }
 
+    @SuppressWarnings("deprecation")
+    private WifiManager.WifiLock createWifiLock(WifiManager wm) {
+        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+        return wm.createWifiLock(mode, "bitBasS:MediaPlaybackWifiLock");
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
@@ -109,8 +142,10 @@ public class MediaPlaybackService extends Service {
         }
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            currentIsPlaying = false;
             playbackActive = false;
-            releaseWakeLock();
+            CapacitorWebView.setKeepAliveInBackground(false);
+            releaseLocks();
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
@@ -118,7 +153,9 @@ public class MediaPlaybackService extends Service {
         if (ACTION_CMD_PLAY.equals(action)) {
             currentIsPlaying = true;
             playbackActive = true;
-            acquireWakeLock();
+            CapacitorWebView.setKeepAliveInBackground(true);
+            acquireLocks();
+            BitBassMediaPlugin.wakeWebViewForPlayback();
             updateSessionAndNotification(true);
             BitBassMediaPlugin.dispatchMediaAction("play", -1L);
             return START_STICKY;
@@ -126,18 +163,21 @@ public class MediaPlaybackService extends Service {
         if (ACTION_CMD_PAUSE.equals(action)) {
             currentIsPlaying = false;
             playbackActive = false;
-            releaseWakeLock();
-            updateSessionAndNotification(true);
+            CapacitorWebView.setKeepAliveInBackground(false);
+            releaseLocks();
+            updateSessionAndNotification(false);
             BitBassMediaPlugin.dispatchMediaAction("pause", -1L);
             return START_STICKY;
         }
         if (ACTION_CMD_NEXT.equals(action)) {
-            updateSessionAndNotification(true);
+            BitBassMediaPlugin.wakeWebViewForPlayback();
+            updateSessionAndNotification(playbackActive);
             BitBassMediaPlugin.dispatchMediaAction("next", -1L);
             return START_STICKY;
         }
         if (ACTION_CMD_PREV.equals(action)) {
-            updateSessionAndNotification(true);
+            BitBassMediaPlugin.wakeWebViewForPlayback();
+            updateSessionAndNotification(playbackActive);
             BitBassMediaPlugin.dispatchMediaAction("prev", -1L);
             return START_STICKY;
         }
@@ -157,11 +197,12 @@ public class MediaPlaybackService extends Service {
         currentPositionMs = Math.max(0L, positionMs);
         currentIsPlaying = isPlaying;
         playbackActive = isPlaying;
+        CapacitorWebView.setKeepAliveInBackground(isPlaying);
 
         if (isPlaying) {
-            acquireWakeLock();
+            acquireLocks();
         } else {
-            releaseWakeLock();
+            releaseLocks();
         }
 
         String nextArt = artwork != null ? artwork : "";
@@ -173,7 +214,7 @@ public class MediaPlaybackService extends Service {
             }
         }
 
-        updateSessionAndNotification(true);
+        updateSessionAndNotification(isPlaying);
 
         if (artworkChanged && !nextArt.isEmpty()) {
             loadArtworkAsync(nextArt);
@@ -250,17 +291,29 @@ public class MediaPlaybackService extends Service {
 
         Notification notification = buildNotification();
         if (ensureForeground) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                );
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    );
+                } else {
+                    startForeground(NOTIFICATION_ID, notification);
+                }
+            } catch (Exception ignored) {
+                if (notificationManager != null) {
+                    try {
+                        notificationManager.notify(NOTIFICATION_ID, notification);
+                    } catch (Exception ignoredNotify) {
+                    }
+                }
             }
         } else if (notificationManager != null) {
-            notificationManager.notify(NOTIFICATION_ID, notification);
+            try {
+                notificationManager.notify(NOTIFICATION_ID, notification);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -360,19 +413,31 @@ public class MediaPlaybackService extends Service {
         }
     }
 
-    private void acquireWakeLock() {
+    private void acquireLocks() {
         try {
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire();
+            if (wakeLock != null) {
+                wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
             }
         } catch (Exception ignored) {
         }
     }
 
-    private void releaseWakeLock() {
+    private void releaseLocks() {
         try {
             if (wakeLock != null && wakeLock.isHeld()) {
                 wakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
             }
         } catch (Exception ignored) {
         }
@@ -388,8 +453,10 @@ public class MediaPlaybackService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        currentIsPlaying = false;
         playbackActive = false;
-        releaseWakeLock();
+        CapacitorWebView.setKeepAliveInBackground(false);
+        releaseLocks();
         stopForegroundCompat();
         stopSelf();
         super.onTaskRemoved(rootIntent);
@@ -397,8 +464,10 @@ public class MediaPlaybackService extends Service {
 
     @Override
     public void onDestroy() {
+        currentIsPlaying = false;
         playbackActive = false;
-        releaseWakeLock();
+        CapacitorWebView.setKeepAliveInBackground(false);
+        releaseLocks();
         mainHandler.removeCallbacksAndMessages(null);
         artworkExecutor.shutdownNow();
         if (mediaSession != null) {

@@ -47,6 +47,7 @@ import { apiFetch, resolveApiUrl } from './utils/api';
 import { loadYouTubeIframeApi } from './audio/youtubePlayer';
 import {
   stopNativeMediaService,
+  subscribeNativeAppBackground,
   subscribeNativeMediaActions,
   syncNativeMediaState,
 } from './audio/nativeMedia';
@@ -340,6 +341,9 @@ export default function App() {
   const activeEngineRef = useRef<'audio' | 'youtube'>('audio');
   const userPausedRef = useRef<boolean>(false);
   const hiddenAtRef = useRef<number>(0);
+  const appInBackgroundRef = useRef<boolean>(false);
+  const ytBgResumeAttemptsRef = useRef<number>(0);
+  const ytBgResumeTimerRef = useRef<number | null>(null);
   const handleNextRef = useRef<() => Promise<void>>(async () => {});
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const localFilePickerRef = useRef<HTMLInputElement | null>(null);
@@ -572,6 +576,11 @@ export default function App() {
     async (videoId: string, candidates: string[] = [videoId], startSeconds = 0) => {
       activeEngineRef.current = 'youtube';
       userPausedRef.current = false;
+      ytBgResumeAttemptsRef.current = 0;
+      if (ytBgResumeTimerRef.current !== null) {
+        window.clearTimeout(ytBgResumeTimerRef.current);
+        ytBgResumeTimerRef.current = null;
+      }
       ytCandidatesRef.current = candidates.length > 0 ? candidates : [videoId];
       ytCandidateIdxRef.current = Math.max(0, ytCandidatesRef.current.indexOf(videoId));
       setResolvedYoutubeId(videoId);
@@ -646,21 +655,34 @@ export default function App() {
               }
             } else if (e.data === YT.PlayerState.PLAYING) {
               userPausedRef.current = false;
+              ytBgResumeAttemptsRef.current = 0;
+              if (ytBgResumeTimerRef.current !== null) {
+                window.clearTimeout(ytBgResumeTimerRef.current);
+                ytBgResumeTimerRef.current = null;
+              }
               setIsPlaying(true);
               const dur = e.target.getDuration?.();
               if (Number.isFinite(dur) && dur > 0) setDuration(dur);
             } else if (e.data === YT.PlayerState.PAUSED) {
-              // Prevent mobile browsers from pausing iframe automatically right when minimizing
-              if (
-                document.hidden &&
-                !userPausedRef.current &&
-                Date.now() - hiddenAtRef.current < 2500
-              ) {
-                try {
-                  e.target.playVideo?.();
-                } catch {
-                  // ignore
+              // Prevent Android WebView / mobile browsers from pausing iframe when minimized or screen turns off
+              const inBackground = document.hidden || appInBackgroundRef.current;
+              if (inBackground && !userPausedRef.current && ytBgResumeAttemptsRef.current < 5) {
+                ytBgResumeAttemptsRef.current += 1;
+                const delayMs = Math.min(1500, 150 * ytBgResumeAttemptsRef.current);
+                const player = e.target;
+                if (ytBgResumeTimerRef.current !== null) {
+                  window.clearTimeout(ytBgResumeTimerRef.current);
                 }
+                ytBgResumeTimerRef.current = window.setTimeout(() => {
+                  ytBgResumeTimerRef.current = null;
+                  if (activeEngineRef.current === 'youtube' && !userPausedRef.current) {
+                    try {
+                      player.playVideo?.();
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }, delayMs);
                 return;
               }
               setIsPlaying(false);
@@ -725,6 +747,7 @@ export default function App() {
 
       // 1. Direct YouTube full track
       if (track.source === 'youtube' && track.youtubeVideoId) {
+        activeEngineRef.current = 'youtube';
         if (audioRef.current) audioRef.current.pause();
         setPlaybackMode(preferVideoMode ? 'video' : 'audio');
         await playYoutubeVideoId(
@@ -736,6 +759,7 @@ export default function App() {
 
       // 2. Album / Artist catalog track: resolve full-length stream (never 30s preview!)
       if (track.needsFullResolve) {
+        activeEngineRef.current = 'youtube';
         if (audioRef.current) audioRef.current.pause();
         setPlaybackMode(preferVideoMode ? 'video' : 'audio');
         setLoadingVideo(true);
@@ -1050,6 +1074,11 @@ export default function App() {
     (shouldPlay: boolean) => {
       if (!currentTrack) return;
       userPausedRef.current = !shouldPlay;
+      ytBgResumeAttemptsRef.current = 0;
+      if (ytBgResumeTimerRef.current !== null) {
+        window.clearTimeout(ytBgResumeTimerRef.current);
+        ytBgResumeTimerRef.current = null;
+      }
       if (activeEngineRef.current === 'youtube' && ytPlayerRef.current) {
         if (shouldPlay) {
           ytPlayerRef.current.playVideo?.();
@@ -1395,7 +1424,14 @@ export default function App() {
     };
     const onPlay = () => setIsPlaying(true);
     const onPause = () => {
-      if (playbackMode === 'audio') setIsPlaying(false);
+      if (activeEngineRef.current === 'audio' && !audio.ended) {
+        if ((document.hidden || appInBackgroundRef.current) && !userPausedRef.current) {
+          dspEngine.resume();
+          void audio.play().catch(() => {});
+          return;
+        }
+        setIsPlaying(false);
+      }
     };
 
     audio.addEventListener('timeupdate', onTimeUpdate);
@@ -1411,7 +1447,7 @@ export default function App() {
       audio.removeEventListener('play', onPlay);
       audio.removeEventListener('pause', onPause);
     };
-  }, [handleNext, playbackMode]);
+  }, [handleNext]);
 
   // Background Audio Keepalive & Visibility Resilience (keeps playback alive when app is minimized)
   useEffect(() => {
@@ -1443,10 +1479,16 @@ export default function App() {
     const onVisibilityChange = () => {
       if (document.hidden) {
         hiddenAtRef.current = Date.now();
-        if (isPlaying) {
+        appInBackgroundRef.current = true;
+        if (isPlaying && !userPausedRef.current) {
           dspEngine.resume();
+          if (activeEngineRef.current === 'audio' && audioRef.current?.paused) {
+            void audioRef.current.play().catch(() => {});
+          }
         }
       } else {
+        appInBackgroundRef.current = false;
+        ytBgResumeAttemptsRef.current = 0;
         dspEngine.resume();
       }
     };
@@ -1533,7 +1575,8 @@ export default function App() {
   };
 
   useEffect(() => {
-    let cleanup: (() => void) | null = null;
+    let cleanupActions: (() => void) | null = null;
+    let cleanupBg: (() => void) | null = null;
     let active = true;
     void subscribeNativeMediaActions((ev) => {
       const h = nativeActionHandlersRef.current;
@@ -1545,12 +1588,32 @@ export default function App() {
         h.seekTo(ev.seekSec);
       }
     }).then((unsub) => {
-      if (active) cleanup = unsub;
+      if (active) cleanupActions = unsub;
+      else unsub();
+    });
+    void subscribeNativeAppBackground((bg) => {
+      appInBackgroundRef.current = bg;
+      if (bg) {
+        hiddenAtRef.current = Date.now();
+        if (!userPausedRef.current) {
+          dspEngine.resume();
+        }
+      } else {
+        ytBgResumeAttemptsRef.current = 0;
+        dspEngine.resume();
+      }
+    }).then((unsub) => {
+      if (active) cleanupBg = unsub;
       else unsub();
     });
     return () => {
       active = false;
-      if (cleanup) cleanup();
+      if (cleanupActions) cleanupActions();
+      if (cleanupBg) cleanupBg();
+      if (ytBgResumeTimerRef.current !== null) {
+        window.clearTimeout(ytBgResumeTimerRef.current);
+        ytBgResumeTimerRef.current = null;
+      }
     };
   }, []);
 
